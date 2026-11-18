@@ -35,6 +35,13 @@
         "field key": "releaseNotes",
         "page leaf": "whats-new",
         "character count": "4000"
+      },
+      {
+        "field name": "Keywords",
+        "field key": "keywords",
+        "page leaf": "metadata/keywords",
+        "character count": "",
+        "keywords injection": ""
       }
     ]
   },
@@ -96,13 +103,29 @@
         "field name": "Tagline",
         "field key": "tagline",
         "page leaf": "promos/{promoName}/{promoVariant}",
-        "character count": "80"
+        "character count": "80",
+        "keywords injection": "Yes"
+      },
+      {
+        "field name": "Tagline Featured",
+        "field key": "taglineFeatured",
+        "page leaf": "promos/{promoName}/{promoVariant}",
+        "character count": "48",
+        "keywords injection": "Yes"
+      },
+      {
+        "field name": "Tagline Featured Short",
+        "field key": "taglineFeaturedShort",
+        "page leaf": "promos/{promoName}/{promoVariant}",
+        "character count": "23",
+        "keywords injection": "Yes"
       },
       {
         "field name": "Description",
         "field key": "description",
         "page leaf": "promos/{promoName}/{promoVariant}",
-        "character count": "500"
+        "character count": "500",
+        "keywords injection": "Yes"
       }
     ]
   },

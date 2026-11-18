@@ -41,6 +41,25 @@ describe('import-export-html', () => {
   });
 
   describe('buildPageHtml', () => {
+    it('merges featured promo fields and preserves them when an older workbook updates other fields', () => {
+      const original = buildPageHtml({
+        tagline: 'Original tagline',
+        description: 'Original description',
+      }, schema, 'google', 'promo');
+      const withFeatured = buildPageHtml({
+        taglineFeatured: 'Featured tagline',
+        taglineFeaturedShort: 'Short featured tagline',
+      }, schema, 'google', 'promo', original);
+      const updated = buildPageHtml({ tagline: 'Updated legacy tagline' }, schema, 'google', 'promo', withFeatured);
+
+      expect(parsePageFields(updated, schema, 'google', 'promo')).to.deep.equal({
+        tagline: 'Updated legacy tagline',
+        taglineFeatured: 'Featured tagline',
+        taglineFeaturedShort: 'Short featured tagline',
+        description: 'Original description',
+      });
+    });
+
     it('updates an existing field and preserves page structure', () => {
       const html = buildPageHtml(
         { name: 'Adobe Express' },

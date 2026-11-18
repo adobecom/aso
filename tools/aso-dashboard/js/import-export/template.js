@@ -64,7 +64,7 @@ function getRowRole(languagesValue) {
   if (label === ROW_ROLE_ENGLISH_SOURCE_LABEL) return ROW_ROLE_ENGLISH_SOURCE;
   if (label === ROW_ROLE_ENGLISH_SOURCE_KW_LABEL) return `${ROW_ROLE_ENGLISH_SOURCE}-kw`;
   if (label === ROW_ROLE_LOCALIZED_LABEL) return ROW_ROLE_LOCALIZED;
-  if (label.startsWith('Character Count - Max')) return 'char-count';
+  if (label === 'Character Count' || label.startsWith('Character Count - Max')) return 'char-count';
   if (label === KEYWORD_INSTRUCTIONS) return 'keywords';
   return null;
 }

@@ -258,6 +258,115 @@ describe('import buildImportWriteRequests', () => {
     expect(writes[0].pagePath).to.include('/source/en-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name');
     expect(writes[0].updates[0].value).to.equal('express, design');
   });
+
+  it('imports Apple listing Keywords as text without mixing it with keyword injection', async () => {
+    const parsed = {
+      settings: { product: 'adobe-express', year: '2026', quarter: 'q1', month: 'may' },
+      languageNames: ['German'],
+      metadata: {
+        apple: [{
+          fieldName: 'App Name',
+          englishSource: { German: 'App name source' },
+          keywords: { German: 'injection, terms' },
+        }, {
+          fieldName: 'Keywords',
+          englishSource: { German: 'store,search,terms' },
+          localized: { German: 'Do not import localized keywords' },
+          keywords: { German: 'Ignore even if a workbook supplies an injection row' },
+        }],
+      },
+    };
+    const args = { parsed, schema, sheetMap, languageIndex, productsPath: 'products-redesign' };
+    const writes = buildImportWriteRequests(args);
+    const keywordWrites = buildKeywordImportWrites(args);
+
+    expect(writes.map((write) => [write.fieldKey, write.text])).to.deep.equal([
+      ['name', 'App name source'],
+      ['keywords', 'store,search,terms'],
+    ]);
+    expect(writes[1].pagePath).to.equal(
+      '/source/en-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/keywords',
+    );
+    expect(writes[1].charLimit).to.equal(null);
+    expect(keywordWrites).to.have.length(1);
+    expect(keywordWrites[0].pagePath).to.equal(writes[0].pagePath);
+    expect(keywordWrites[0].updates).to.deep.equal([
+      { fieldName: 'App Name', languageName: 'German', value: 'injection, terms' },
+    ]);
+  });
+
+  ['populated', 'missing', 'blank'].forEach((featuredFields) => {
+    it(`imports Google promo variants with ${featuredFields} featured fields`, async () => {
+      const ExcelJS = createTestExcelJS();
+      const fields = [
+        { fieldKey: 'tagline', fieldName: 'Tagline', charLimit: 80, text: 'Original tagline' },
+        { fieldKey: 'taglineFeatured', fieldName: 'Tagline Featured', charLimit: 48, text: 'f'.repeat(49) },
+        { fieldKey: 'taglineFeaturedShort', fieldName: 'Tagline Featured Short', charLimit: 23, text: 's'.repeat(24) },
+        { fieldKey: 'description', fieldName: 'Description', charLimit: 500, text: 'Original description' },
+      ].filter((field) => featuredFields !== 'missing' || !field.fieldKey.startsWith('taglineFeatured'));
+      const populatedFields = fields.filter(
+        (field) => featuredFields !== 'blank' || !field.fieldKey.startsWith('taglineFeatured'),
+      );
+      const payload = {
+        settings: { product: 'adobe-express', year: '2026', quarter: 'q1', month: 'may' },
+        languageNames: ['German', 'Romanian'],
+        promos: [{
+          promoName: 'summer',
+          devices: {
+            google: {
+              variants: Object.fromEntries(['default', 'v2'].map((variantLabel) => [
+                variantLabel,
+                {
+                  variantLabel,
+                  fields: fields.map((field) => {
+                    const hasContent = populatedFields.includes(field);
+                    return {
+                      ...field,
+                      acceptsKeywords: true,
+                      englishSource: hasContent ? { German: field.text, Romanian: field.text } : {},
+                      localized: { German: 'Localized copy must not be imported' },
+                      keywords: hasContent ? { German: 'design, create', Romanian: 'ignored' } : {},
+                    };
+                  }),
+                },
+              ])),
+            },
+          },
+        }],
+      };
+      const workbook = buildWorkbook(ExcelJS, payload);
+      const parsed = await parseWorkbook(await workbook.xlsx.writeBuffer(), ExcelJS);
+      const args = { parsed, schema, sheetMap, languageIndex, productsPath: 'products-redesign' };
+      const writes = buildImportWriteRequests(args);
+      const keywordWrites = buildKeywordImportWrites(args);
+
+      expect(writes).to.have.length(populatedFields.length * 4);
+      expect(writes.every((write) => write.rowRole === ROW_ROLE_ENGLISH_SOURCE)).to.be.true;
+      ['default', 'v2'].forEach((variant) => {
+        const sourceWrites = writes.filter(
+          (write) => write.language.name === 'German' && write.promoVariant === variant,
+        );
+        expect(sourceWrites.map((write) => write.fieldKey)).to.deep.equal(
+          populatedFields.map((field) => field.fieldKey),
+        );
+        sourceWrites.forEach((write, index) => {
+          expect(write.text).to.equal(populatedFields[index].text);
+          expect(write.pagePath).to.equal(
+            `/source/en-de/products-redesign/adobe-express/google/2026/q1/may/store-updates/promos/summer/${variant}`,
+          );
+        });
+        const keywordWrite = keywordWrites.find((write) => write.pagePath.endsWith(`/${variant}`));
+        expect(keywordWrite.updates).to.deep.equal(populatedFields.map((field) => ({ fieldName: field.fieldName, languageName: 'German', value: 'design, create' })));
+        const overLimit = findOverCharLimitWrites(sourceWrites);
+        expect(overLimit.map((entry) => [entry.fieldName, entry.length, entry.charLimit]))
+          .to.deep.equal(featuredFields === 'populated' ? [
+            ['Tagline Featured', 49, 48],
+            ['Tagline Featured Short', 24, 23],
+          ] : []);
+      });
+      expect(keywordWrites).to.have.length(2);
+    });
+  });
 });
 
 describe('findOverCharLimitWrites', () => {

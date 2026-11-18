@@ -3,7 +3,11 @@ import { readFile } from '@web/test-runner-commands';
 import sinon from 'sinon';
 import { buildLanguageIndex } from '../../../../../tools/aso-dashboard/js/lib/translate-paths.js';
 import { collectExportData, findOverCharLimitCells } from '../../../../../tools/aso-dashboard/js/import-export/collect.js';
+import { buildPageHtml } from '../../../../../tools/aso-dashboard/js/import-export/html.js';
+import { applyKeywordUpdates } from '../../../../../tools/aso-dashboard/js/import-export/keywords.js';
+import { buildExportPayload, buildWorkbook, parseWorkbook } from '../../../../../tools/aso-dashboard/js/import-export/template.js';
 import { ROW_ROLE_ENGLISH_SOURCE, ROW_ROLE_LOCALIZED } from '../../../../../tools/aso-dashboard/js/import-export/paths.js';
+import { createTestExcelJS } from '../../helpers/test-exceljs.js';
 
 describe('import-export-collect', () => {
   let schema;
@@ -259,6 +263,146 @@ describe('import-export-collect', () => {
 
     const nameCell = result.cells.find((cell) => cell.fieldKey === 'name');
     expect(nameCell?.keywordText).to.equal('express, design');
+  });
+
+  it('round-trips Apple listing Keywords without treating them as injection keywords', async () => {
+    const german = languages.find((lang) => lang.name === 'German');
+    fetchPage = sinon.stub().callsFake(async (_org, _repo, pagePath) => {
+      const fieldKey = pagePath.endsWith('/metadata/keywords') ? 'keywords' : 'name';
+      const localized = !pagePath.startsWith('/source/');
+      return {
+        html: buildPageHtml({ [fieldKey]: localized ? `Translated ${fieldKey}` : `Source ${fieldKey}` }, schema, 'apple', 'listing'),
+        htmlFound: true,
+        spacingSidecar: null,
+        keywordsSidecar: {
+          ':type': 'sheet',
+          data: [{
+            language: 'German',
+            'App Name': 'injection, terms',
+            Keywords: 'Stale sidecar value must not become listing text or injection',
+          }],
+        },
+      };
+    });
+    const result = await collectExportData({
+      org: 'test-org',
+      repo: 'test-repo',
+      token: 'token',
+      schema,
+      sheetMap,
+      products: ['adobe-express'],
+      languages: [german],
+      devices: ['apple'],
+      year: '2026',
+      quarter: 'q1',
+      month: 'may',
+      blockTypes: ['listing'],
+      selection: { fieldsByDeviceBlock: { 'apple:listing': ['name', 'keywords'] } },
+      fetchPage,
+      fetchSpacingSidecar: sinon.stub().resolves(null),
+    });
+    const payload = buildExportPayload({
+      settings: { product: 'adobe-express' },
+      languageNames: ['German'],
+      schema,
+      sheetMap,
+      cells: result.cells,
+    });
+    const ExcelJS = createTestExcelJS();
+    const workbook = buildWorkbook(ExcelJS, payload);
+    const parsed = await parseWorkbook(await workbook.xlsx.writeBuffer(), ExcelJS);
+    const [appName, listingKeywords] = parsed.metadata.apple;
+
+    expect(appName.keywords.German).to.equal('injection, terms');
+    expect(listingKeywords.englishSource.German).to.equal('Source keywords');
+    expect(listingKeywords.localized.German).to.equal('Translated keywords');
+    expect(listingKeywords.acceptsKeywords).to.be.false;
+    expect(listingKeywords.keywords).to.deep.equal({});
+    expect(payload.metadata.apple[1].charLimit).to.equal(null);
+    expect(result.cells.filter((cell) => cell.fieldKey === 'keywords')
+      .every((cell) => cell.keywordText === '')).to.be.true;
+  });
+
+  it('exports featured Google promo text, translations, limits and keywords for both variants', async () => {
+    const german = languages.find((lang) => lang.name === 'German');
+    const fields = [
+      ['Tagline', 'tagline', 'Original tagline'],
+      ['Tagline Featured', 'taglineFeatured', 'f'.repeat(49)],
+      ['Tagline Featured Short', 'taglineFeaturedShort', 's'.repeat(24)],
+      ['Description', 'description', 'Original description'],
+    ];
+    fetchPage = sinon.stub().callsFake(async (_org, _repo, pagePath) => {
+      const variant = pagePath.split('/').pop();
+      const isSource = pagePath.startsWith('/source/');
+      const html = buildPageHtml(Object.fromEntries(fields.map(([, key, text]) => [
+        key, isSource ? `${variant}: ${text}` : `Translated ${variant}: ${key}`,
+      ])), schema, 'google', 'promo');
+      const keywordsSidecar = applyKeywordUpdates(null, {
+        blockKey: 'aso-app (google, promo)',
+        languages: [german],
+        updates: fields.map(([fieldName]) => ({ fieldName, languageName: 'German', value: `${variant} keywords for ${fieldName}` })),
+      });
+      return { html, htmlFound: true, keywordsSidecar, spacingSidecar: null };
+    });
+
+    const result = await collectExportData({
+      org: 'test-org',
+      repo: 'test-repo',
+      token: 'token',
+      schema,
+      sheetMap,
+      products: ['adobe-express'],
+      languages: [german],
+      devices: ['google'],
+      year: '2026',
+      quarter: 'q1',
+      month: 'may',
+      blockTypes: ['promo'],
+      promoContexts: ['default', 'v2'].map((promoVariant) => ({ promoName: 'summer', promoVariant, device: 'google' })),
+      fetchPage,
+      fetchSpacingSidecar: sinon.stub().resolves(null),
+    });
+    const payload = buildExportPayload({
+      settings: { product: 'adobe-express', year: '2026', quarter: 'q1', month: 'may' },
+      languageNames: ['German'],
+      schema,
+      sheetMap,
+      cells: result.cells,
+    });
+    const ExcelJS = createTestExcelJS();
+    const workbook = buildWorkbook(ExcelJS, payload);
+    const ws = workbook.getWorksheet('Promos');
+    const parsed = await parseWorkbook(await workbook.xlsx.writeBuffer(), ExcelJS);
+
+    expect(fetchPage.callCount).to.equal(4);
+    ['default', 'v2'].forEach((variant) => {
+      const exportedFields = parsed.promos[0].devices.google.variants[variant].fields;
+      expect(exportedFields.map((field) => field.fieldName)).to.deep.equal(
+        fields.map(([name]) => name),
+      );
+      exportedFields.forEach((field, index) => {
+        const [name, key, text] = fields[index];
+        expect(field.englishSource.German).to.equal(`${variant}: ${text}`);
+        expect(field.localized.German).to.equal(`Translated ${variant}: ${key}`);
+        expect(field.keywords.German).to.equal(`${variant} keywords for ${name}`);
+      });
+    });
+    const featuredRows = [];
+    ws.eachRow((row, rowNumber) => {
+      if (row.getCell(1).value === 'Tagline Featured'
+        || row.getCell(1).value === 'Tagline Featured Short') {
+        featuredRows.push(rowNumber);
+      }
+    });
+    expect(featuredRows).to.have.length(4);
+    featuredRows.forEach((rowNumber, index) => {
+      const limit = index % 2 === 0 ? 48 : 23;
+      expect(ws.getRow(rowNumber + 1).getCell(2).value).to.equal(`Character Count - Max ${limit}`);
+      expect(ws.getRow(rowNumber + 1).getCell(3).value).to.equal(
+        `${ws.getRow(rowNumber).getCell(3).value.length}/${limit}`,
+      );
+      expect(ws.getRow(rowNumber).getCell(3).fill.fgColor.argb).to.equal('FFF8D7DA');
+    });
   });
 
   it('scopes a device-tagged promo context to its own device, not every device', async () => {
