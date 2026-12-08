@@ -266,6 +266,7 @@ function buildExportPayload({
   cells,
   languageNames,
   languages = [],
+  playReleaseNotesLanguages = languages.filter((language) => languageNames.includes(language.name)),
   schema,
   sheetMap,
   skipped = [],
@@ -316,8 +317,8 @@ function buildExportPayload({
         record.playReleaseNotesBlob = buildPlayReleaseNotesBlob(
           record.fieldName,
           record.localized,
-          languages,
-          languageNames,
+          playReleaseNotesLanguages,
+          playReleaseNotesLanguages.map((language) => language.name),
         );
       }
       metadata[group.device].push(record);

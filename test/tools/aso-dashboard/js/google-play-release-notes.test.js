@@ -31,6 +31,11 @@ describe('google-play-release-notes', () => {
       expect(formatPlayLocaleTag('en-us')).to.equal('en-US');
     });
 
+    it('maps Australian and Canadian regional paths to English Play tags', () => {
+      expect(formatPlayLocaleTag('/au')).to.equal('en-AU');
+      expect(formatPlayLocaleTag({ localizedPath: '/ca' })).to.equal('en-CA');
+    });
+
     it('strips leading slash and maps /en-gb to en-GB', () => {
       expect(formatPlayLocaleTag('/en-gb')).to.equal('en-GB');
     });
@@ -72,6 +77,19 @@ describe('google-play-release-notes', () => {
   });
 
   describe('buildGooglePlayReleaseNotesBlob', () => {
+    it('uses en-AU and en-CA tags for Australian and Canadian notes', () => {
+      expect(buildGooglePlayReleaseNotesBlob([
+        { name: 'English - Australia', localizedPath: '/au' },
+        { name: 'English - Canada', localizedPath: '/ca' },
+      ], {
+        'English - Australia': { 'Release Notes': 'Australian notes' },
+        'English - Canada': { 'Release Notes': 'Canadian notes' },
+      }, 'Release Notes')).to.equal(
+        '<en-AU>\n\nAustralian notes\n\n</en-AU>\n\n'
+        + '<en-CA>\n\nCanadian notes\n\n</en-CA>',
+      );
+    });
+
     it('builds tagged sections using language objects with localizedPath', () => {
       const languages = [
         { name: 'English', localizedPath: '/' },

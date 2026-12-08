@@ -357,6 +357,38 @@ describe('import-export-template', () => {
     expect(parsed.metadata.google[0].localized.German).to.equal('DE release notes');
   });
 
+  it('keeps aggregate languages independent of selected workbook columns', async () => {
+    const english = languages.find((language) => language.name === 'English');
+    const german = languages.find((language) => language.name === 'German');
+    const payload = buildExportPayload({
+      settings: { product: 'adobe-express', year: '2026', quarter: 'q1', month: 'may' },
+      languageNames: ['German'],
+      languages: [german],
+      playReleaseNotesLanguages: [english, german],
+      schema,
+      sheetMap,
+      cells: [english, german].map((language) => ({
+        sheet: 'Metadata',
+        device: 'google',
+        blockType: 'listing',
+        fieldKey: 'releaseNotes',
+        fieldName: 'Release Notes',
+        pageLeaf: 'whats-new',
+        rowRole: ROW_ROLE_LOCALIZED,
+        language,
+        text: `${language.name} notes`,
+      })),
+    });
+
+    expect(payload.metadata.google[0].playReleaseNotesBlob).to.equal(
+      '<en-US>\n\nEnglish notes\n\n</en-US>\n\n<de-DE>\n\nGerman notes\n\n</de-DE>',
+    );
+    const workbook = buildWorkbook(ExcelJS, payload);
+    const parsed = await parseWorkbook(await workbook.xlsx.writeBuffer(), ExcelJS);
+    expect(parsed.languageNames).to.deep.equal(['German']);
+    expect(parsed.metadata.google[0].localized).to.deep.equal({ German: 'German notes' });
+  });
+
   it('aligns Apple and Google language columns by giving Apple the same Aggregated (Play paste) column', async () => {
     const payload = buildExportPayload({
       settings: { product: 'adobe-express', year: '2026', quarter: 'q1', month: 'may' },

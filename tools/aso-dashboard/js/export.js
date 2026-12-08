@@ -40,6 +40,9 @@ import {
   buildWorkbook,
   parseWorkbook,
 } from './import-export/template.js';
+import { ROW_ROLE_LOCALIZED, resolvePagePath } from './import-export/paths.js';
+import { formatPlayLocaleTag, isReleaseNotesField } from './google-play-release-notes.js';
+import { fetchLanguageIndex } from './lib/translate-paths.js';
 import { createAdminFetch, createFetchPage } from './lib/da-page-fetch.js';
 import { isFileTooLarge, loadExcelJS, MAX_WORKBOOK_FILE_BYTES } from './lib/excel-loader.js';
 import { loadJSZip } from './lib/zip-loader.js';
@@ -297,6 +300,68 @@ function showImageExportStatus(message, duration = 2500) {
   }, duration);
 }
 
+async function collectRequiredEnglishReleaseNotes({
+  allLanguages,
+  configFile,
+  collectExportDataFn,
+  cells,
+  ...options
+}) {
+  const { devices = ['apple', 'google'], blockTypes, selection } = options;
+  if (!devices.includes('google')
+    || (blockTypes && !blockTypes.includes('listing'))
+    || (selection?.blockTypes?.length && !selection.blockTypes.includes('listing'))) return null;
+
+  const field = listSchemaFields(options.schema, options.sheetMap, 'google', 'listing')
+    .find((entry) => isReleaseNotesField(entry.fieldName));
+  const selectedFields = selection?.fieldsByDeviceBlock?.['google:listing'];
+  if (!field || (selectedFields && !selectedFields.includes(field.fieldKey))) return null;
+
+  const isEnglishUS = (language) => formatPlayLocaleTag(language) === 'en-US';
+  const availableLanguages = allLanguages || options.languages;
+  let english = options.languages.find(isEnglishUS) || availableLanguages.find(isEnglishUS);
+  if (!english && !allLanguages) {
+    const languageIndex = await fetchLanguageIndex({
+      context: { org: options.org, repo: options.repo },
+      token: options.token,
+      configFile,
+    });
+    english = languageIndex.find(isEnglishUS);
+  }
+  if (!english) {
+    throw new Error('Google Play release notes export requires an en-US regional language in the translation configuration.');
+  }
+
+  let englishCells = cells;
+  if (!options.languages.some(isEnglishUS)) {
+    const result = await collectExportDataFn({
+      ...options,
+      languages: [english],
+      devices: ['google'],
+      blockTypes: ['listing'],
+      rowRoles: [ROW_ROLE_LOCALIZED],
+      selection: { fieldsByDeviceBlock: { 'google:listing': [field.fieldKey] } },
+    });
+    englishCells = result.cells;
+  }
+  const englishNotes = englishCells.find((cell) => cell.device === 'google'
+    && cell.blockType === 'listing' && cell.fieldKey === field.fieldKey
+    && cell.rowRole === ROW_ROLE_LOCALIZED && isEnglishUS(cell.language));
+  if (!englishNotes?.text?.trim()) {
+    const pagePath = resolvePagePath({
+      ...options,
+      product: options.products[0],
+      language: english,
+      device: 'google',
+      pageLeaf: field.pageLeaf,
+      rowRole: ROW_ROLE_LOCALIZED,
+    });
+    throw new Error('Google Play release notes export requires non-empty en-US regional release notes. '
+      + `Add content at ${pagePath} and export again.`);
+  }
+  return englishNotes;
+}
+
 async function buildProductExportArtifacts({
   org,
   repo,
@@ -305,6 +370,7 @@ async function buildProductExportArtifacts({
   sheetMap,
   product,
   languages,
+  allLanguages,
   devices,
   releasePeriod,
   blockTypes,
@@ -315,9 +381,10 @@ async function buildProductExportArtifacts({
   productsPath = getRelativeProductsPath(),
   storeType = readStoreType(),
   testName,
+  configFile = getConfigFileOverride(),
   collectExportDataFn = collectExportData,
 }) {
-  const collectResult = await collectExportDataFn({
+  const collectOptions = {
     org,
     repo,
     token,
@@ -336,9 +403,25 @@ async function buildProductExportArtifacts({
     promoContexts,
     selection,
     fetchPage,
+  };
+  const collectResult = await collectExportDataFn(collectOptions);
+  const englishNotes = await collectRequiredEnglishReleaseNotes({
+    ...collectOptions,
+    allLanguages,
+    configFile,
+    collectExportDataFn,
+    cells: collectResult.cells,
   });
+  const cells = englishNotes && !collectResult.cells.includes(englishNotes)
+    ? [...collectResult.cells, englishNotes] : collectResult.cells;
 
   const languageNames = languages.map((language) => language.name);
+  const playReleaseNotesLanguages = englishNotes
+    ? [
+      englishNotes.language,
+      ...languages.filter((language) => formatPlayLocaleTag(language) !== 'en-US'),
+    ]
+    : languages;
   const payload = buildExportPayload({
     settings: {
       product,
@@ -348,14 +431,14 @@ async function buildProductExportArtifacts({
       quarter: releasePeriod.quarter,
       month: releasePeriod.month,
     },
-    cells: collectResult.cells,
+    cells,
     languages,
     languageNames,
+    playReleaseNotesLanguages,
     schema,
     sheetMap,
     skipped: collectResult.skipped,
   });
-
   const workbook = buildWorkbook(ExcelJS, payload);
   const buffer = await workbook.xlsx.writeBuffer();
   const testSuffix = testName ? `-${testName}` : '';
@@ -434,6 +517,7 @@ async function handleExport(org, repo, token) {
         sheetMap,
         product,
         languages,
+        allLanguages: [...languageIndexByName.values()],
         devices,
         releasePeriod,
         blockTypes,
@@ -458,6 +542,7 @@ async function handleExport(org, repo, token) {
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('[aso export]', error);
+    if (summaryContainer) summaryContainer.textContent = error.message || 'Could not export workbook.';
     showExportStatus('Export failed');
   }
 }

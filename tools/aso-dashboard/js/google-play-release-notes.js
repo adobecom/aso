@@ -1,5 +1,7 @@
 /** Map translate `location` path segments to Google Play Console release-notes locale tags. */
 export const LOCALE_TAG_OVERRIDES = {
+  au: 'en-AU',
+  ca: 'en-CA',
   'es-mx': 'es-419',
   'fil-ph': 'fil',
   'id-id': 'id',
