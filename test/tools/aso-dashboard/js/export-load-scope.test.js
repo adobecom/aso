@@ -12,6 +12,8 @@ import {
   devicesFromParsed,
   fieldKeysWithContent,
   findMissingPromos,
+  handleLoadScopeFile,
+  init,
   languageNamesWithContent,
   populateProductDropdown,
   refreshMediaAssetsAvailability,
@@ -20,10 +22,145 @@ import {
   restrictPromoCheckboxesToFile,
 } from '../../../../tools/aso-dashboard/js/export.js';
 import { refreshFieldCheckboxes } from '../../../../tools/aso-dashboard/js/field-scope-settings.js';
+import { buildWorkbook } from '../../../../tools/aso-dashboard/js/import-export/template.js';
+import { initReleasePeriodSettings } from '../../../../tools/aso-dashboard/js/release-period-settings.js';
+import { clearListCache, fetchProducts } from '../../../../tools/aso-dashboard/js/lib/utils.js';
+import { createTestExcelJS } from '../helpers/test-exceljs.js';
 
 describe('export "load scope from file" helpers', () => {
   afterEach(() => {
     document.body.innerHTML = '';
+  });
+
+  describe('handleLoadScopeFile product discovery', () => {
+    const context = { org: 'test-org', repo: 'test-repo' };
+    const token = 'test-token';
+    const existingProducts = [{ name: 'product-a', path: '/products-redesign/product-a' }];
+    let products;
+    let fetchStub;
+    let file;
+    let originalExcelJS;
+
+    beforeEach(async () => {
+      const html = await readFile({ path: '../../../../tools/aso-dashboard/aso-dashboard.html' });
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      doc.querySelectorAll('script').forEach((script) => script.remove());
+      document.body.innerHTML = doc.body.innerHTML;
+      initReleasePeriodSettings();
+      const schema = JSON.parse(await readFile({ path: '../mocks/block-schema.json' }));
+      const sheetMap = JSON.parse(await readFile({ path: '../mocks/sheet-to-block-map.json' }));
+      const translate = JSON.parse(await readFile({ path: '../mocks/translate.json' }));
+      products = existingProducts;
+      clearListCache();
+      fetchStub = sinon.stub(window, 'fetch').callsFake(async (url) => {
+        const { pathname } = new URL(url);
+        if (pathname.endsWith('/products-redesign')) return Response.json(products);
+        if (pathname.endsWith('/block-schema.json')) return Response.json(schema);
+        if (pathname.endsWith('/sheet-to-block-map.json')) return Response.json(sheetMap);
+        if (pathname.endsWith('/translate.json')) return Response.json(translate);
+        if (pathname.endsWith('/store-tests')) {
+          return Response.json([{ name: 'sample-test', path: '/mock/store-tests/sample-test' }]);
+        }
+        if (pathname.endsWith('/promos')) {
+          return Response.json([{ name: 'sample-promo', path: '/mock/promos/sample-promo' }]);
+        }
+        if (pathname.endsWith('/promos/sample-promo')) {
+          return Response.json([{ name: 'default', path: '/mock/promos/sample-promo/default.html', ext: 'html' }]);
+        }
+        return new Response('', { status: 404 });
+      });
+      await fetchProducts({ context, token, refresh: true });
+      await init({ context, token });
+      applyProduct('product-a');
+      originalExcelJS = window.ExcelJS;
+      window.ExcelJS = createTestExcelJS();
+      const workbook = buildWorkbook(window.ExcelJS, {
+        settings: {
+          product: 'product-b',
+          storeType: 'store-tests',
+          testName: 'sample-test',
+          year: '2026',
+          quarter: 'q4',
+          month: 'november',
+        },
+        languageNames: ['English'],
+        promos: [{
+          promoName: 'sample-promo',
+          devices: {
+            google: {
+              variants: {
+                default: {
+                  variantLabel: 'default',
+                  fields: [{
+                    fieldName: 'Tagline',
+                    charLimit: 80,
+                    englishSource: { English: 'Existing English content' },
+                    localized: {},
+                  }],
+                },
+              },
+            },
+          },
+        }],
+      });
+      file = new File([await workbook.xlsx.writeBuffer()], 'scope.xlsx');
+      fetchStub.resetHistory();
+    });
+
+    afterEach(() => {
+      window.ExcelJS = originalExcelJS;
+      clearListCache();
+      sinon.restore();
+    });
+
+    it('refreshes stale products before selecting scope and discovering English-only promos', async () => {
+      products = [...existingProducts, { name: 'product-b', path: '/products-redesign/product-b' }];
+
+      await handleLoadScopeFile(context.org, context.repo, token, file);
+
+      expect(document.getElementById('export-product').value).to.equal('product-b');
+      expect(document.querySelector('.store-test-checkbox:checked')?.value).to.equal('sample-test');
+      expect(document.querySelector('.promo-name-checkbox:checked')?.value).to.equal('sample-promo');
+      expect(document.getElementById('export-button').disabled).to.be.false;
+      const summary = document.getElementById('export-scope-file-summary').textContent;
+      expect(summary).to.include('Loaded from file: product-b');
+      expect(summary).not.to.include('Not found in DA anymore');
+      const productCalls = fetchStub.getCalls().filter(
+        ({ args }) => new URL(args[0]).pathname.endsWith('/products-redesign'),
+      );
+      expect(productCalls).to.have.length(1);
+      expect(new URL(productCalls[0].args[0]).searchParams.has('cb')).to.be.true;
+      fetchStub.resetHistory();
+      expect((await fetchProducts({ context, token })).map(({ value }) => value))
+        .to.deep.equal(['product-a', 'product-b']);
+      expect(fetchStub.called).to.be.false;
+    });
+
+    it('reports a genuinely missing product without applying scope or claiming promos were deleted', async () => {
+      await handleLoadScopeFile(context.org, context.repo, token, file);
+
+      const summary = document.getElementById('export-scope-file-summary').textContent;
+      expect(summary).to.include('Product "product-b" was not found in DA');
+      expect(summary).not.to.include('Not found in DA anymore');
+      expect(document.getElementById('export-product').value).to.equal('product-a');
+      expect(fetchStub.callCount).to.equal(1);
+    });
+
+    it('reports a failed refresh separately from a missing product and keeps the previous scope', async () => {
+      sinon.stub(console, 'error');
+      fetchStub.resolves(new Response('', { status: 403 }));
+
+      await handleLoadScopeFile(context.org, context.repo, token, file);
+
+      const summary = document.getElementById('export-scope-file-summary').textContent;
+      expect(summary).to.include('Could not refresh products from DA');
+      expect(summary).not.to.include('was not found');
+      expect(document.getElementById('export-product').value).to.equal('product-a');
+      expect(fetchStub.callCount).to.equal(1);
+      expect((await fetchProducts({ context, token })).map(({ value }) => value))
+        .to.deep.equal(['product-a']);
+      expect(fetchStub.callCount).to.equal(1);
+    });
   });
 
   describe('applyProduct', () => {
@@ -77,6 +214,15 @@ describe('export "load scope from file" helpers', () => {
   });
 
   describe('languageNamesWithContent', () => {
+    it('includes localized-only content across metadata, promos, and images/videos', () => {
+      expect(languageNamesWithContent({
+        languageNames: ['English', 'German', 'French', 'Japanese'],
+        metadata: { apple: [{ localized: { German: 'Foto' } }] },
+        imagesVideos: { google: [{ localized: { French: 'Image' } }] },
+        promos: [{ devices: { apple: { variants: { default: { fields: [{ localized: { Japanese: 'Copy' } }] } } } } }],
+      })).to.deep.equal(['German', 'French', 'Japanese']);
+    });
+
     it('keeps only languages with a non-empty englishSource cell somewhere in the file', () => {
       const parsed = {
         languageNames: ['English', 'German', 'Romanian'],
@@ -299,6 +445,13 @@ describe('export "load scope from file" helpers', () => {
       { fieldName: 'App Name', fieldKey: 'name' },
       { fieldName: 'Subtitle', fieldKey: 'subtitle' },
     ];
+
+    it('includes localized-only fields while skipping blank translations', () => {
+      expect(fieldKeysWithContent([
+        { fieldName: 'App Name', localized: { German: 'Foto' } },
+        { fieldName: 'Subtitle', localized: { German: '  ' } },
+      ], schemaFields)).to.deep.equal(['name']);
+    });
 
     it('keeps only fields with a non-empty englishSource in any language', () => {
       const fields = [

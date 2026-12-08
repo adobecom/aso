@@ -16,6 +16,8 @@ import { applyKeywordUpdates } from './import-export/keywords.js';
 import {
   buildConstantsImportWrites,
   extractConstantsFromText,
+  MARK_END,
+  MARK_START,
   mergeConstantsUpdates,
 } from './import-export/constants.js';
 import { constantsPathFromPagePath } from '../../../utils/aso-constants.js';
@@ -29,6 +31,7 @@ import {
   buildHtmlSourcePath,
   keywordsSidecarPath,
   ROW_ROLE_ENGLISH_SOURCE,
+  ROW_ROLE_LOCALIZED,
   resolvePagePath,
 } from './import-export/paths.js';
 import {
@@ -95,14 +98,11 @@ function collectWorkbookFieldBlocks(parsed) {
   return entries;
 }
 
-// A language is "being translated" if some field's englishSource for it was actually filled
-// in — matches what buildImportWriteRequests would write for text, not just whether the
-// language exists as a column header in the template (the template lists every supported
-// language whether or not this particular import touches it).
-function languageNamesWithContent(parsed, workbookBlocks) {
+function languageNamesWithContent(parsed, workbookBlocks, rowRole) {
   const withContent = new Set();
+  const property = rowRole === ROW_ROLE_LOCALIZED ? 'localized' : 'englishSource';
   workbookBlocks.forEach(({ field }) => {
-    Object.entries(field.englishSource || {}).forEach(([languageName, text]) => {
+    Object.entries(field[property] || {}).forEach(([languageName, text]) => {
       if (String(text ?? '').trim()) withContent.add(languageName);
     });
   });
@@ -168,11 +168,13 @@ function buildImportWriteRequests({
     languageIndex.forEach((language) => {
       if (!languageNames.includes(language.name)) return;
 
-      const englishSourceText = field.englishSource?.[language.name]?.trim();
-      if (englishSourceText) {
+      [ROW_ROLE_ENGLISH_SOURCE, ROW_ROLE_LOCALIZED].forEach((rowRole) => {
+        const values = rowRole === ROW_ROLE_LOCALIZED ? field.localized : field.englishSource;
+        const inputText = values?.[language.name]?.trim();
+        if (!inputText) return;
         const pagePath = resolvePagePath({
           language,
-          rowRole: ROW_ROLE_ENGLISH_SOURCE,
+          rowRole,
           pageLeaf: schemaField.pageLeaf,
           productsPath,
           product,
@@ -184,23 +186,23 @@ function buildImportWriteRequests({
           testName,
         });
         if (pagePath) {
-          // Extract DNT spans to {{slug}} tokens; literals go to the sibling -constants.html.
-          const { text, constants } = extractConstantsFromText(
-            englishSourceText,
-            language.name,
-            schemaField.fieldKey,
-          );
+          const literalText = inputText.split(MARK_START).join('').split(MARK_END).join('');
+          // Only source rows participate in DNT extraction; translations remain literal.
+          const { text, constants } = rowRole === ROW_ROLE_ENGLISH_SOURCE
+            ? extractConstantsFromText(inputText, language.name, schemaField.fieldKey)
+            : { text: literalText, constants: [] };
           requests.push({
             product,
             device,
             language,
-            rowRole: ROW_ROLE_ENGLISH_SOURCE,
+            rowRole,
             fieldKey: schemaField.fieldKey,
             fieldName: schemaField.fieldName,
             blockType,
             pageLeaf: schemaField.pageLeaf,
             pagePath,
             text,
+            inputText: literalText,
             constants,
             constantsPath: constants.length ? constantsPathFromPagePath(pagePath) : undefined,
             charLimit: schemaField.charLimit,
@@ -208,9 +210,7 @@ function buildImportWriteRequests({
             promoVariant: promoContext.promoVariant,
           });
         }
-      }
-
-      // Localized copy is never written by import — that comes from DA's own loc pipeline.
+      });
     });
   });
 
@@ -291,18 +291,14 @@ function buildKeywordImportWrites({
 
 // Media assets have no workbook representation (see media-collect.js), so there's nothing
 // to write from the uploaded file — but authors still need a page to drop screenshots/videos
-// into once a release exists, per language, exactly like text: one source page per device per
-// distinct page leaf (typically images/assets and videos/assets) per language actually being
-// translated in this import — English's own "source" page is the plain root path; every other
-// language gets its own market-review page (e.g. /source/en-de/...), same as
-// buildImportWriteRequests. What authors put in each is still manual (see
-// buildImportSummaryHtml's note) — this only makes sure there's a page for each language to
-// open.
+// into once a release exists. Scaffold the source or regional tree matching the populated
+// workbook rows; existing media pages are never overwritten.
 function buildMediaAssetsPageRequests({
   devices,
   schema,
   languageIndex,
   languageNames,
+  rowRole = ROW_ROLE_ENGLISH_SOURCE,
   productsPath,
   product,
   year,
@@ -323,7 +319,7 @@ function buildMediaAssetsPageRequests({
 
         const pagePath = resolvePagePath({
           language,
-          rowRole: ROW_ROLE_ENGLISH_SOURCE,
+          rowRole,
           pageLeaf: field.pageLeaf,
           productsPath,
           product,
@@ -339,7 +335,7 @@ function buildMediaAssetsPageRequests({
         const key = `${device}::${pagePath}`;
         if (seen.has(key)) return;
         seen.add(key);
-        requests.push({ device, pageLeaf: field.pageLeaf, pagePath, language });
+        requests.push({ device, pageLeaf: field.pageLeaf, pagePath, language, rowRole });
       });
     });
   });
@@ -377,7 +373,14 @@ function dedupeImportWrites(requests) {
     const path = String(request.pagePath ?? '').trim();
     if (!path || !request.text?.trim()) return;
     const key = `${path}::${request.fieldKey ?? ''}`;
-    if (!byKey.has(key)) byKey.set(key, request);
+    const existing = byKey.get(key);
+    if (existing && (existing.inputText ?? existing.text) !== (request.inputText ?? request.text)) {
+      throw new Error(`Import conflict at ${path}, field "${request.fieldName || request.fieldKey}": `
+        + `${existing.language?.name || 'Unknown language'} (${existing.rowRole || 'source'}) and `
+        + `${request.language?.name || 'Unknown language'} (${request.rowRole || 'source'}) `
+        + 'contain different text. No content was written.');
+    }
+    if (!existing) byKey.set(key, request);
   });
   return [...byKey.values()];
 }
@@ -550,7 +553,7 @@ function groupImportResultsByPage(results) {
 
   (results || []).forEach((result) => {
     if (!result.ok || !result.pagePath) return;
-    if (result.rowRole !== ROW_ROLE_ENGLISH_SOURCE) return;
+    if (![ROW_ROLE_ENGLISH_SOURCE, ROW_ROLE_LOCALIZED].includes(result.rowRole)) return;
 
     // Grouped by page, not field, so fields sharing one page collapse into one row.
     const key = [
@@ -565,6 +568,7 @@ function groupImportResultsByPage(results) {
         promoVariant: result.promoVariant,
         englishPath: null,
         sourcePages: [],
+        localizedPages: [],
       });
     }
 
@@ -573,7 +577,11 @@ function groupImportResultsByPage(results) {
       group.fieldNames.push(result.fieldName);
     }
 
-    if (String(result.language?.sourcePath ?? '').trim() === '/') {
+    if (result.rowRole === ROW_ROLE_LOCALIZED) {
+      if (!group.localizedPages.some((page) => page.pagePath === result.pagePath)) {
+        group.localizedPages.push({ label: result.language.name, pagePath: result.pagePath });
+      }
+    } else if (String(result.language?.sourcePath ?? '').trim() === '/') {
       group.englishPath = result.pagePath;
     } else {
       const label = extractMarketSourceLabel(result.language);
@@ -621,7 +629,8 @@ function markOverLimitPages(groups, overLimit) {
       .filter((entry) => group.fieldNames.includes(entry.fieldName))
       .map((entry) => {
         if (group.englishPath === entry.pagePath) return { ...entry, label: 'English' };
-        const page = group.sourcePages.find((p) => p.pagePath === entry.pagePath);
+        const page = [...group.sourcePages, ...(group.localizedPages || [])]
+          .find((p) => p.pagePath === entry.pagePath);
         return page ? { ...entry, label: page.label } : null;
       })
       .filter(Boolean);
@@ -649,11 +658,16 @@ function buildMediaAssetsPageGroups(mediaAssetsPages) {
         promoVariant: undefined,
         englishPath: null,
         sourcePages: [],
+        localizedPages: [],
       });
     }
 
     const group = groups.get(key);
-    if (String(page.language?.sourcePath ?? '').trim() === '/') {
+    if (page.rowRole === ROW_ROLE_LOCALIZED) {
+      if (!group.localizedPages.some((entry) => entry.pagePath === page.pagePath)) {
+        group.localizedPages.push({ label: page.language.name, pagePath: page.pagePath });
+      }
+    } else if (String(page.language?.sourcePath ?? '').trim() === '/') {
       group.englishPath = page.pagePath;
     } else {
       const label = extractMarketSourceLabel(page.language);
@@ -709,6 +723,9 @@ function collectBulkPreviewPaths(groups) {
   groups.forEach((group) => {
     if (group.englishPath) paths.add(group.englishPath);
     group.sourcePages.forEach((page) => {
+      if (page.pagePath) paths.add(page.pagePath);
+    });
+    (group.localizedPages || []).forEach((page) => {
       if (page.pagePath) paths.add(page.pagePath);
     });
 
@@ -785,6 +802,9 @@ function renderImportPageList(groups, org, repo) {
     const otherPagesLines = group.sourcePages.length
       ? `<div>Also: ${renderPageLinks(group.sourcePages, org, repo)}</div>`
       : '';
+    const regionalPagesLines = group.localizedPages?.length
+      ? `<div>Regional: ${renderPageLinks(group.localizedPages, org, repo)}</div>`
+      : '';
 
     return `
       <li>
@@ -795,7 +815,7 @@ function renderImportPageList(groups, org, repo) {
           <p class="import-page-link">${englishLink}</p>
           <p class="import-page-keywords">${keywordsCell}</p>
           <div class="import-page-over-limit">${overLimitCell}</div>
-          <div class="import-page-secondary">${otherPagesLines}</div>
+          <div class="import-page-secondary">${otherPagesLines}${regionalPagesLines}</div>
         </div>
       </li>
     `;
@@ -834,6 +854,9 @@ function renderMediaAssetsPageTable(mediaAssetsPages, org, repo) {
     const otherPagesLines = group.sourcePages.length
       ? `<span>${renderPageLinks(group.sourcePages, org, repo)}</span>`
       : '<span class="import-page-missing">—</span>';
+    const regionalPagesLines = group.localizedPages?.length
+      ? `<span>Regional: ${renderPageLinks(group.localizedPages, org, repo)}</span>`
+      : '';
 
     return `
       <li>
@@ -841,7 +864,7 @@ function renderMediaAssetsPageTable(mediaAssetsPages, org, repo) {
           <p>${deviceLabel}</p>
           <p>${group.fieldNames.join(', ')}</p>
           <p class="import-page-link">${englishLink}</p>
-          <p class="import-page-secondary">${otherPagesLines}</p>
+          <p class="import-page-secondary">${otherPagesLines}${regionalPagesLines}</p>
         </div>
       </li>
     `;
@@ -894,13 +917,17 @@ function buildImportSummaryHtml(summary, org, repo) {
   markOverLimitPages(groups, summary.overLimit);
   // Only the English root — Loc Project produces the market-review pages itself.
   const mediaAssetsPaths = (summary.mediaAssetsPages || [])
-    .filter((page) => String(page.language?.sourcePath ?? '').trim() === '/')
+    .filter((page) => page.ok && page.rowRole !== ROW_ROLE_LOCALIZED
+      && String(page.language?.sourcePath ?? '').trim() === '/')
     .map((page) => page.pagePath);
+  const mediaAssetsGroups = buildMediaAssetsPageGroups(
+    (summary.mediaAssetsPages || []).filter((page) => page.ok),
+  );
   return `
     <p>${lines.join('<br>')}</p>
     <div class="import-copy-row">
       ${renderCopyEnglishButton(groups, repo, org, mediaAssetsPaths)}
-      ${renderBulkPreviewButton(groups, repo, org)}
+      ${renderBulkPreviewButton([...groups, ...mediaAssetsGroups], repo, org)}
     </div>
     ${renderImportPageList(groups, org, repo)}
     ${renderMediaAssetsPageTable(summary.mediaAssetsPages, org, repo)}
@@ -975,14 +1002,23 @@ async function runImport({
   const workbookBlocks = collectWorkbookFieldBlocks(parsed);
   const devices = [...new Set(workbookBlocks.map((entry) => entry.device))];
   const scope = resolveImportScope(parsed.settings);
-  const mediaAssetsRequests = buildMediaAssetsPageRequests({
-    devices,
-    schema,
-    languageIndex,
-    languageNames: languageNamesWithContent(parsed, workbookBlocks),
-    productsPath,
-    ...scope,
-  });
+  const mediaAssetsPathsSeen = new Set();
+  const mediaAssetsRequests = [ROW_ROLE_ENGLISH_SOURCE, ROW_ROLE_LOCALIZED]
+    .flatMap((rowRole) => (
+      buildMediaAssetsPageRequests({
+        devices,
+        schema,
+        languageIndex,
+        languageNames: languageNamesWithContent(parsed, workbookBlocks, rowRole),
+        rowRole,
+        productsPath,
+        ...scope,
+      })
+    )).filter((request) => {
+      if (mediaAssetsPathsSeen.has(request.pagePath)) return false;
+      mediaAssetsPathsSeen.add(request.pagePath);
+      return true;
+    });
 
   const [results, keywordResults, mediaAssetsPages, constantsResults] = await Promise.all([
     executeImportWrites(org, repo, token, writes, schema),

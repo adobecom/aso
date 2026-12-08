@@ -700,7 +700,7 @@ function applyProduct(product) {
 }
 
 // Same field shape import's collectWorkbookFieldBlocks walks (metadata, promos, images-videos
-// across both devices) — flattened here since we only need each field's englishSource map,
+// across both devices) — flattened here since we only need each field's content maps,
 // not the device/blockType/promoContext tagging import attaches.
 function collectFieldBlocks(parsed) {
   const fields = [];
@@ -718,13 +718,15 @@ function collectFieldBlocks(parsed) {
   return fields;
 }
 
-// A language "had content" if some field's englishSource for it was actually filled in —
+// A language "had content" if some field's source or localized cell was filled in —
 // matches what import would write, not just whether the language exists as a column header.
 function languageNamesWithContent(parsed) {
   const withContent = new Set();
   collectFieldBlocks(parsed).forEach((field) => {
-    Object.entries(field.englishSource || {}).forEach(([languageName, text]) => {
-      if (String(text ?? '').trim()) withContent.add(languageName);
+    [field.englishSource, field.localized].forEach((values) => {
+      Object.entries(values || {}).forEach(([languageName, text]) => {
+        if (String(text ?? '').trim()) withContent.add(languageName);
+      });
     });
   });
   return (parsed.languageNames || []).filter((name) => withContent.has(name));
@@ -825,12 +827,13 @@ function restrictPromoCheckboxesToFile(promos) {
   });
 }
 
-// A field "had content in the file" if any language's englishSource column was filled in —
+// A field "had content in the file" if any source or localized cell was filled in —
 // matches schema fields by name (parsed fields only carry fieldName) to get back to fieldKey.
 function fieldKeysWithContent(fields, schemaFields) {
   const keyByName = new Map(schemaFields.map((field) => [field.fieldName, field.fieldKey]));
   return (fields || [])
-    .filter((field) => Object.values(field.englishSource || {}).some((text) => String(text ?? '').trim()))
+    .filter((field) => [field.englishSource, field.localized]
+      .some((values) => Object.values(values || {}).some((text) => String(text ?? '').trim())))
     .map((field) => keyByName.get(field.fieldName))
     .filter(Boolean);
 }
@@ -903,6 +906,19 @@ async function handleLoadScopeFile(org, repo, token, file) {
       return;
     }
 
+    let products;
+    try {
+      products = await fetchProducts({ context: { org, repo }, token, refresh: true });
+    } catch {
+      if (summaryContainer) summaryContainer.textContent = 'Could not refresh products from DA. Please try again.';
+      return;
+    }
+    if (!products.some(({ value }) => value === parsed.settings.product)) {
+      if (summaryContainer) summaryContainer.textContent = `Product "${parsed.settings.product}" was not found in DA. Check the product name and products path.`;
+      return;
+    }
+
+    populateProductDropdown(products);
     applyProduct(parsed.settings.product);
     applyReleasePeriod(parsed.settings);
     applyStoreType(parsed.settings.storeType);
@@ -1060,6 +1076,7 @@ export {
   devicesFromParsed,
   fieldKeysWithContent,
   findMissingPromos,
+  handleLoadScopeFile,
   languageNamesWithContent,
   populateProductDropdown,
   refreshMediaAssetsAvailability,

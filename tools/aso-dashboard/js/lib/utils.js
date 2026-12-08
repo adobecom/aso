@@ -157,15 +157,18 @@ export function getConfigFileOverride() {
   return urlParams.get('configFile') || undefined;
 }
 
-export async function fetchProducts({ context, token }) {
+export async function fetchProducts({ context, token, refresh = false }) {
   const productsPath = getRelativeProductsPath();
-  if (productsCache[productsPath]) return productsCache[productsPath];
+  if (!refresh && productsCache[productsPath]) return productsCache[productsPath];
   const { org, repo } = context;
   const data = await authFetch(
     `https://admin.da.live/list/${org}/${repo}/${productsPath}`,
     token,
     'products',
+    'json',
+    refresh,
   );
+  if (!data && refresh) throw new Error('Could not refresh products from DA.');
   if (!data) return [];
   const products = data
     .filter((item) => item.name && item.path && !item.ext)

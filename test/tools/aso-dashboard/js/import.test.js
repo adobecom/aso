@@ -37,6 +37,15 @@ import {
   parseWorkbook,
 } from '../../../../tools/aso-dashboard/js/import-export/template.js';
 import { createTestExcelJS } from '../helpers/test-exceljs.js';
+import { collectExportData } from '../../../../tools/aso-dashboard/js/import-export/collect.js';
+import {
+  buildPageHtml,
+  parseFieldFromPage,
+} from '../../../../tools/aso-dashboard/js/import-export/html.js';
+import {
+  MARK_END,
+  MARK_START,
+} from '../../../../tools/aso-dashboard/js/import-export/constants.js';
 
 describe('import buildImportWriteRequests', () => {
   let schema;
@@ -50,7 +59,7 @@ describe('import buildImportWriteRequests', () => {
     languageIndex = buildLanguageIndex(translateData.languages.data, translateData);
   });
 
-  it('creates english-source writes from metadata rows, and never writes localized copy', () => {
+  it('imports source and localized metadata independently into their configured trees', () => {
     const requests = buildImportWriteRequests({
       parsed: {
         settings: {
@@ -84,9 +93,13 @@ describe('import buildImportWriteRequests', () => {
     expect(sourceWrite.pagePath).to.include('/source/en-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name');
     expect(sourceWrite.text).to.equal('Managed DE source');
 
-    // Localized copy is never pushed by import — translations come from DA's own loc pipeline.
-    expect(requests.every((request) => request.rowRole === ROW_ROLE_ENGLISH_SOURCE)).to.be.true;
-    expect(requests).to.have.length(1);
+    const localizedWrite = requests.find((request) => request.rowRole === ROW_ROLE_LOCALIZED);
+    expect(localizedWrite.pagePath).to.equal(
+      '/de-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name',
+    );
+    expect(localizedWrite.text).to.equal('Localized DE');
+    expect(localizedWrite.constants).to.deep.equal([]);
+    expect(requests).to.have.length(2);
     // App Name's schema character count (30) travels with the request for later validation.
     expect(sourceWrite.charLimit).to.equal(30);
   });
@@ -206,12 +219,27 @@ describe('import buildImportWriteRequests', () => {
       },
       {
         pagePath: '/source/en-us/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name',
-        text: 'Shared source duplicate',
+        text: 'Shared source',
       },
     ];
     const deduped = dedupeImportWrites(requests);
     expect(deduped).to.have.length(1);
     expect(deduped[0].text).to.equal('Shared source');
+  });
+
+  it('rejects differing cells targeting the same page and field', () => {
+    const shared = { pagePath: '/metadata/app-name', fieldKey: 'name', fieldName: 'App Name' };
+    expect(() => dedupeImportWrites([
+      { ...shared, rowRole: ROW_ROLE_ENGLISH_SOURCE, text: 'Source' },
+      { ...shared, rowRole: ROW_ROLE_LOCALIZED, text: 'Different copy' },
+    ])).to.throw('Import conflict at /metadata/app-name, field "App Name"');
+  });
+
+  it('compares original text so different constants cannot hide behind identical tokens', () => {
+    expect(() => dedupeImportWrites([
+      { pagePath: '/metadata/app-name', fieldKey: 'name', text: '{{constant-name}}', inputText: 'First constant' },
+      { pagePath: '/metadata/app-name', fieldKey: 'name', text: '{{constant-name}}', inputText: 'Second constant' },
+    ])).to.throw('Import conflict');
   });
 
   it('keeps separate writes for different fields that share the same page path', () => {
@@ -271,7 +299,7 @@ describe('import buildImportWriteRequests', () => {
         }, {
           fieldName: 'Keywords',
           englishSource: { German: 'store,search,terms' },
-          localized: { German: 'Do not import localized keywords' },
+          localized: { German: 'lokale,suchbegriffe' },
           keywords: { German: 'Ignore even if a workbook supplies an injection row' },
         }],
       },
@@ -283,11 +311,15 @@ describe('import buildImportWriteRequests', () => {
     expect(writes.map((write) => [write.fieldKey, write.text])).to.deep.equal([
       ['name', 'App name source'],
       ['keywords', 'store,search,terms'],
+      ['keywords', 'lokale,suchbegriffe'],
     ]);
     expect(writes[1].pagePath).to.equal(
       '/source/en-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/keywords',
     );
     expect(writes[1].charLimit).to.equal(null);
+    expect(writes[2].pagePath).to.equal(
+      '/de-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/keywords',
+    );
     expect(keywordWrites).to.have.length(1);
     expect(keywordWrites[0].pagePath).to.equal(writes[0].pagePath);
     expect(keywordWrites[0].updates).to.deep.equal([
@@ -324,7 +356,7 @@ describe('import buildImportWriteRequests', () => {
                       ...field,
                       acceptsKeywords: true,
                       englishSource: hasContent ? { German: field.text, Romanian: field.text } : {},
-                      localized: { German: 'Localized copy must not be imported' },
+                      localized: { German: 'Lokaler Text' },
                       keywords: hasContent ? { German: 'design, create', Romanian: 'ignored' } : {},
                     };
                   }),
@@ -340,11 +372,15 @@ describe('import buildImportWriteRequests', () => {
       const writes = buildImportWriteRequests(args);
       const keywordWrites = buildKeywordImportWrites(args);
 
-      expect(writes).to.have.length(populatedFields.length * 4);
-      expect(writes.every((write) => write.rowRole === ROW_ROLE_ENGLISH_SOURCE)).to.be.true;
+      expect(writes).to.have.length(populatedFields.length * 4 + fields.length * 2);
+      const localizedWrites = writes.filter((write) => write.rowRole === ROW_ROLE_LOCALIZED);
+      expect(localizedWrites).to.have.length(fields.length * 2);
+      expect(localizedWrites.every((write) => write.text === 'Lokaler Text'
+        && write.pagePath.startsWith('/de-de/'))).to.be.true;
       ['default', 'v2'].forEach((variant) => {
         const sourceWrites = writes.filter(
-          (write) => write.language.name === 'German' && write.promoVariant === variant,
+          (write) => write.language.name === 'German' && write.promoVariant === variant
+            && write.rowRole === ROW_ROLE_ENGLISH_SOURCE,
         );
         expect(sourceWrites.map((write) => write.fieldKey)).to.deep.equal(
           populatedFields.map((field) => field.fieldKey),
@@ -418,7 +454,7 @@ describe('import page summary helpers', () => {
     expect(extractMarketSourceLabel({ sourcePath: '/', code: 'ro' })).to.equal('ro');
   });
 
-  it('groupImportResultsByPage puts the base English write on englishPath, market writes in sourcePages, and ignores any localized result', () => {
+  it('groups English, market source, and regional pages separately', () => {
     const english = languageIndex.find((language) => language.name === 'English');
     const german = languageIndex.find((language) => language.name === 'German');
 
@@ -443,8 +479,6 @@ describe('import page summary helpers', () => {
         language: german,
         pagePath: '/source/en-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name',
       },
-      // Import never produces a ROW_ROLE_LOCALIZED result — this simulates one anyway to lock
-      // in that grouping actively ignores it rather than surfacing it as an "Other page".
       {
         ok: true,
         device: 'apple',
@@ -476,7 +510,10 @@ describe('import page summary helpers', () => {
       label: 'en-de',
       pagePath: '/source/en-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name',
     }]);
-    expect(group.localizedPages).to.be.undefined;
+    expect(group.localizedPages).to.deep.equal([{
+      label: 'German',
+      pagePath: '/de-de/products-redesign/adobe-express/apple/2026/q1/may/store-updates/metadata/app-name',
+    }]);
   });
 
   it('groupImportResultsByPage ignores failed writes', () => {
@@ -1108,6 +1145,257 @@ describe('runImport', () => {
 
     expect(error).to.exist;
     expect(error.message).to.include('Could not load');
+  });
+
+  describe('workbook save-back', () => {
+    let schema;
+    let sheetMap;
+    let languageIndex;
+    let sources;
+    let fetchStub;
+    let ExcelJS;
+    const settings = { product: 'adobe-express', year: '2026', quarter: 'q1', month: 'may' };
+    const leaf = '/products-redesign/adobe-express/apple/2026/q1/may/store-updates';
+    const regionalName = `/de-de${leaf}/metadata/app-name`;
+
+    beforeEach(async () => {
+      schema = JSON.parse(await readFile({ path: '../mocks/block-schema.json' }));
+      sheetMap = JSON.parse(await readFile({ path: '../mocks/sheet-to-block-map.json' }));
+      const translate = JSON.parse(await readFile({ path: '../mocks/translate.json' }));
+      languageIndex = buildLanguageIndex(translate.languages.data, translate);
+      ExcelJS = createTestExcelJS();
+      sources = new Map();
+      fetchStub = sinon.stub(window, 'fetch').callsFake(async (url, options = {}) => {
+        const { pathname } = new URL(url);
+        const sourcePath = pathname.replace('/source/test-org/test-repo', '');
+        if (!options.method || options.method === 'GET') {
+          if (pathname.endsWith('/block-schema.json')) return Response.json(schema);
+          if (pathname.endsWith('/sheet-to-block-map.json')) return Response.json(sheetMap);
+          if (pathname.endsWith('/translate.json')) return Response.json(translate);
+          return sources.has(sourcePath)
+            ? new Response(sources.get(sourcePath)) : new Response('', { status: 404 });
+        }
+        if (!pathname.endsWith('/versionsource')) {
+          const data = options.body instanceof FormData ? options.body.get('data') : options.body;
+          sources.set(sourcePath, typeof data === 'string' ? data : await data.text());
+        }
+        return new Response('', { status: 200 });
+      });
+    });
+
+    async function importPayload(payload) {
+      const workbook = buildWorkbook(ExcelJS, { settings, languageNames: ['German'], ...payload });
+      return runImport({
+        org: 'test-org',
+        repo: 'test-repo',
+        token: 'test-token',
+        buffer: await workbook.xlsx.writeBuffer(),
+        productsPath: 'products-redesign',
+        ExcelJS,
+      });
+    }
+
+    function readField(pagePath, fieldKey, fieldName, { device = 'apple', blockType = 'listing' } = {}) {
+      return parseFieldFromPage({
+        html: sources.get(`${pagePath}.html`),
+        schema,
+        device,
+        blockType,
+        fieldKey,
+        fieldName,
+      });
+    }
+
+    it('saves localized-only metadata, promos, and media copy and round-trips them without source writes', async () => {
+      const localizedName = '\u65e5\u672c\u8a9e'.repeat(11);
+      const subtitlePath = `/de-de${leaf}/metadata/subtitle.html`;
+      const subtitleHtml = buildPageHtml({ subtitle: 'Keep existing subtitle' }, schema, 'apple', 'listing');
+      sources.set(subtitlePath, subtitleHtml);
+      const summary = await importPayload({
+        metadata: {
+          apple: [
+            { fieldName: 'App Name', englishSource: { German: ' ' }, localized: { German: localizedName } },
+            { fieldName: 'Subtitle', englishSource: {}, localized: { German: ' ' } },
+            { fieldName: 'Keywords', englishSource: {}, localized: { German: 'lokale,suchbegriffe' } },
+          ],
+        },
+        imagesVideos: {
+          apple: [{
+            fieldName: 'Screenshot iPhone Copy 1',
+            englishSource: {},
+            localized: { German: 'Erster Absatz\n\nZweiter Absatz' },
+          }],
+        },
+        promos: [{
+          promoName: 'summer',
+          devices: {
+            google: {
+              variants: {
+                v2: {
+                  variantLabel: 'v2',
+                  fields: [{ fieldName: 'Tagline', englishSource: {}, localized: { German: 'Lokaler Text' } }],
+                },
+              },
+            },
+          },
+        }],
+      });
+
+      expect(summary.failures).to.deep.equal([]);
+      expect(summary.writeCount).to.equal(4);
+      expect(summary.constantsWriteCount).to.equal(0);
+      expect(summary.keywordWriteCount).to.equal(0);
+      expect([...sources.keys()].every((path) => path.startsWith('/de-de/'))).to.be.true;
+      expect([...sources.keys()].some((path) => path.includes('-constants') || path.includes('-keywords.json'))).to.be.false;
+      expect(readField(regionalName, 'name', 'App Name')).to.equal(localizedName);
+      expect(sources.get(subtitlePath)).to.equal(subtitleHtml);
+      expect(summary.overLimit).to.have.length(1);
+      expect(summary.mediaAssetsPages).to.have.length(4);
+      expect(summary.mediaAssetsPages.every((page) => page.rowRole === ROW_ROLE_LOCALIZED))
+        .to.be.true;
+      const html = buildImportSummaryHtml(summary, 'test-org', 'test-repo');
+      expect(html).to.include('Regional:');
+      expect(html).to.include('App Name (German): 33/30');
+      expect(html).not.to.include('open Loc Project');
+      const bulkLink = new DOMParser().parseFromString(html, 'text/html')
+        .querySelector('a[href^="https://da.live/apps/bulk?"]');
+      const bulkPaths = new URL(bulkLink.href).searchParams.get('urls');
+      expect(bulkPaths).to.include(`${regionalName}`);
+      expect(bulkPaths).to.include(
+        '/de-de/products-redesign/adobe-express/google/2026/q1/may/store-updates/images/assets',
+      );
+
+      const { cells } = await collectExportData({
+        org: 'test-org',
+        repo: 'test-repo',
+        token: 'test-token',
+        schema,
+        sheetMap,
+        products: [settings.product],
+        languages: languageIndex.filter((language) => language.name === 'German'),
+        devices: ['apple', 'google'],
+        year: settings.year,
+        quarter: settings.quarter,
+        month: settings.month,
+        productsPath: 'products-redesign',
+        promoContexts: [{ device: 'google', promoName: 'summer', promoVariant: 'v2' }],
+      });
+      const payload = buildExportPayload({ settings, cells, languageNames: ['German'], schema, sheetMap });
+      const roundTrip = await importPayload(payload);
+      expect(roundTrip.failures).to.deep.equal([]);
+      expect(roundTrip.results.every((result) => result.pagePath.startsWith('/de-de/'))).to.be.true;
+      expect(readField(regionalName, 'name', 'App Name')).to.equal(localizedName);
+      const copyPath = `/de-de${leaf}/images/copy`;
+      const spacing = JSON.parse(sources.get(`/de-de${leaf}/images/.copy-spacing.json`));
+      expect(parseFieldFromPage({
+        html: sources.get(`${copyPath}.html`),
+        schema,
+        device: 'apple',
+        blockType: 'images-videos',
+        fieldKey: 'screenshotsiPhoneCopy1',
+        fieldName: 'Screenshot iPhone Copy 1',
+        spacingSidecar: spacing,
+      })).to.equal('Erster Absatz\n\nZweiter Absatz');
+    });
+
+    it('extracts constants and injection keywords only from source rows, keeping translations literal', async () => {
+      const source = 'Try \u65e5\u672c today';
+      const localized = '\u65e5\u672c\u8a9e';
+      const summary = await importPayload({
+        metadata: {
+          apple: [{
+            fieldName: 'App Name',
+            acceptsKeywords: true,
+            englishSource: { German: source },
+            localized: { German: localized },
+            keywords: { German: 'design, create' },
+          }],
+        },
+      });
+      expect(summary.writeCount).to.equal(2);
+      expect(summary.constantsWriteCount).to.equal(1);
+      expect(summary.keywordWriteCount).to.equal(1);
+      expect(readField(`/source/en-de${leaf}/metadata/app-name`, 'name', 'App Name'))
+        .to.equal('Try {{constant-name}} today');
+      expect(readField(regionalName, 'name', 'App Name')).to.equal(localized);
+      expect([...sources.keys()].filter((path) => path.includes('-constants') || path.endsWith('-keywords.json'))
+        .every((path) => path.startsWith('/source/en-de/'))).to.be.true;
+      expect(summary.mediaAssetsPages).to.have.length(4);
+    });
+
+    it('blocks every write, including sidecars and scaffolds, when English source and localized cells conflict', async () => {
+      let error;
+      try {
+        await importPayload({
+          languageNames: ['English', 'German'],
+          metadata: {
+            apple: [{
+              fieldName: 'App Name',
+              englishSource: { English: 'One', German: 'Try \u65e5\u672c today' },
+              localized: { English: 'Two', German: 'Lokaler Text' },
+              keywords: { English: 'design', German: 'create' },
+            }],
+          },
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error?.message).to.include('Import conflict');
+      expect(error.message).to.include('App Name');
+      expect(error.message).to.include('No content was written');
+      expect(fetchStub.getCalls().filter(({ args }) => args[1]?.method
+        && args[1].method !== 'GET')).to.have.length(0);
+      expect(sources.size).to.equal(0);
+    });
+
+    it('writes identical English source and localized cells once and retains source media links for Loc Project', async () => {
+      const summary = await importPayload({
+        languageNames: ['English'],
+        metadata: {
+          apple: [{
+            fieldName: 'App Name',
+            englishSource: { English: 'Same text' },
+            localized: { English: 'Same text' },
+          }],
+        },
+      });
+      expect(summary.writeCount).to.equal(1);
+      expect(summary.mediaAssetsPages).to.have.length(2);
+      expect(summary.mediaAssetsPages.every((page) => page.rowRole === ROW_ROLE_ENGLISH_SOURCE))
+        .to.be.true;
+      expect(buildImportSummaryHtml(summary, 'test-org', 'test-repo'))
+        .to.include('Copy paths & open Loc Project (3)');
+    });
+
+    it('does not send English localized-only pages to Loc Project', async () => {
+      const summary = await importPayload({
+        languageNames: ['English'],
+        metadata: { apple: [{ fieldName: 'App Name', englishSource: {}, localized: { English: 'Local English' } }] },
+      });
+      expect(summary.writeCount).to.equal(1);
+      expect(buildImportSummaryHtml(summary, 'test-org', 'test-repo')).not.to.include('open Loc Project');
+    });
+
+    it('strips workbook DNT markers from localized text without creating constants', () => {
+      const requests = buildImportWriteRequests({
+        parsed: {
+          settings,
+          languageNames: ['German'],
+          metadata: {
+            apple: [{
+              fieldName: 'App Name',
+              localized: { German: `${MARK_START}Literal${MARK_END} text` },
+            }],
+          },
+        },
+        schema,
+        sheetMap,
+        languageIndex,
+        productsPath: 'products-redesign',
+      });
+      expect(requests[0].text).to.equal('Literal text');
+      expect(requests[0].constants).to.deep.equal([]);
+    });
   });
 });
 
